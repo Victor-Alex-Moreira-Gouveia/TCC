@@ -18,11 +18,20 @@ import struct
 import time
 import uuid
 import zlib
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 import requests
 
-BASE_URL = os.getenv('BASE_URL', 'http://localhost:8080').rstrip('/')
+if os.getenv('APP_ENV') != 'testing':
+    raise RuntimeError('Os testes de integração só podem rodar em APP_ENV=testing.')
+if os.getenv('TEST_ISOLATION_PREFLIGHT') != 'passed':
+    raise RuntimeError('Execute a suíte somente pelo runner após o preflight de isolamento.')
+
+BASE_URL = os.getenv('BASE_URL', '').rstrip('/')
+if BASE_URL != 'http://app:8080':
+    raise RuntimeError('BASE_URL deve apontar exclusivamente para o serviço isolado http://app:8080.')
 API = f"{BASE_URL}/api"
 ADMIN_EMAIL = os.getenv('ROOT_EMAIL', 'admin@sistema.com')
 ADMIN_PASSWORD = os.getenv('ROOT_PASSWORD', 'admin123')
@@ -446,6 +455,32 @@ class TestRegistroDenuncia:
             except requests.RequestException:
                 pass
 
+    def test_encaminhamento_depende_de_tipo_e_situacao(self):
+        cases = [
+            ('Animal doméstico', 'violencia_em_andamento', '190'),
+            ('Animal Silvestre', 'animal_ferido', '193'),
+            ('Animal Silvestre', 'relato_passado', '0800 061 8080'),
+            ('Animal doméstico', 'relato_passado', '(11) 3338-0155'),
+        ]
+        admin = get_admin_session()
+        record_ids = []
+        try:
+            for tipo, situacao, telefone in cases:
+                response = requests.post(f'{API}/ajuda', json={
+                    'titulo': f'Encaminhamento {uuid.uuid4()}',
+                    'corpo': 'Relato fictício de integração.',
+                    'tipo_denuncia': tipo,
+                    'nivel_urgencia': 'Ferimento grave',
+                    'situacao_ocorrencia': situacao,
+                })
+                assert response.status_code == 201, response.text
+                record_ids.append(response.json()['data']['id'])
+                recommendation = response.json()['data']['canal_recomendado']
+                assert any(item['numero'] == telefone for item in recommendation['telefones'])
+        finally:
+            for record_id in record_ids:
+                admin.delete(f'{API}/ajuda/{record_id}')
+
     def test_reenvio_da_mesma_denuncia_nao_cria_duplicata_e_permite_confirmar(self):
         key = str(uuid.uuid4())
         payload = {
@@ -534,16 +569,57 @@ class TestPropriedadeEStatusAnimalPerdido:
             assert owner_page.status_code == 200, owner_page.text
             assert 'id="formAnimalPerdido"' in owner_page.text
 
-            created = owner_session.post(f'{API}/animais-perdidos', data=payload)
+            image_bytes = construir_png((20, 120, 210, 255))
+            created = owner_session.post(
+                f'{API}/animais-perdidos', data=payload,
+                files={'imagem': ('pendente.png', io.BytesIO(image_bytes), 'image/png')},
+            )
             assert created.status_code == 201, created.text
             body = created.json()['data']
             created_id = body['id']
             assert body['autor']
             assert body['status'] == 'Perdido'
+            assert body['status_aprovacao'] == 'Pendente'
 
-            own_listing = owner_session.get(f'{API}/animais-perdidos?limit=50').json()['data']
-            own_record = next(item for item in own_listing if item['id'] == created_id)
+            public_rows = owner_session.get(f'{API}/animais-perdidos?limit=50').json()['data']
+            assert all(item['id'] != created_id for item in public_rows)
+            pending_admin = admin_session.get(f'{API}/admin/animais-perdidos')
+            assert pending_admin.status_code == 200, pending_admin.text
+            assert any(
+                item['id'] == created_id and item['status_aprovacao'] == 'Pendente'
+                for item in pending_admin.json()['data']
+            )
+            assert other_session.get(f'{API}/admin/animais-perdidos').status_code == 403
+            assert other_session.patch(
+                f'{API}/admin/animais-perdidos/{created_id}/aprovacao',
+                json={'decisao': 'Aprovado'},
+            ).status_code == 403
+
+            image_url = f'{API}/animais-perdidos/{created_id}/imagem'
+            assert requests.get(image_url).status_code == 404
+            assert owner_session.get(image_url).status_code == 404
+            pending_image = admin_session.get(image_url)
+            assert pending_image.status_code == 200
+            assert pending_image.content == image_bytes
+            assert pending_image.headers.get('Cache-Control') == 'private, no-store'
+
+            premature_found = owner_session.patch(
+                f'{API}/animais-perdidos/{created_id}/status',
+                json={'status': 'Encontrado'},
+            )
+            assert premature_found.status_code == 409, premature_found.text
+            assert premature_found.json()['code'] == 'NOT_PUBLISHED'
+
+            approved = admin_session.patch(
+                f'{API}/admin/animais-perdidos/{created_id}/aprovacao',
+                json={'decisao': 'Aprovado'},
+            )
+            assert approved.status_code == 200, approved.text
+            assert approved.json()['data']['status_aprovacao'] == 'Aprovado'
+            public_rows = owner_session.get(f'{API}/animais-perdidos?limit=50').json()['data']
+            own_record = next(item for item in public_rows if item['id'] == created_id)
             assert own_record['pode_marcar_encontrado'] is True
+            assert requests.get(image_url).status_code == 200
 
             anonymous_update = requests.patch(
                 f'{API}/animais-perdidos/{created_id}/status',
@@ -586,6 +662,192 @@ class TestPropriedadeEStatusAnimalPerdido:
             admin_session.delete(f'{API}/usuarios/{other_id}')
 
 
+    def test_admin_negar_exclui_solicitacao_sem_afetar_outro_animal(self):
+        owner, user_id = get_user_session()
+        admin = get_admin_session()
+        base_payload = {
+            'especie': 'Gato', 'sexo': 'Não informado',
+            'descricao': 'Cadastro temporário para testar a negação.',
+            'local': 'Local de teste', 'data_ocorrido': '2026-10-17',
+            'contato': 'teste@example.invalid', 'status': 'Perdido',
+        }
+        image_bytes = construir_png((180, 45, 90, 255))
+        created_ids = []
+        try:
+            for suffix in ('negado', 'preservado'):
+                payload = {**base_payload, 'nome': f'{suffix}-{uuid.uuid4().hex}'}
+                created = owner.post(
+                    f'{API}/animais-perdidos', data=payload,
+                    files={'imagem': (f'{suffix}.png', io.BytesIO(image_bytes), 'image/png')},
+                )
+                assert created.status_code == 201, created.text
+                created_ids.append(created.json()['data']['id'])
+
+            denied_id, preserved_id = created_ids
+            denied = admin.patch(
+                f'{API}/admin/animais-perdidos/{denied_id}/aprovacao',
+                json={'decisao': 'Negado'},
+            )
+            assert denied.status_code == 200, denied.text
+            assert denied.json()['data']['status_aprovacao'] == 'Negado'
+            assert denied.json()['message'] == 'Solicitação negada e excluída.'
+
+            admin_rows = admin.get(f'{API}/admin/animais-perdidos').json()['data']
+            assert all(item['id'] != denied_id for item in admin_rows)
+            assert any(item['id'] == preserved_id for item in admin_rows)
+            assert requests.get(f'{API}/animais-perdidos?limit=50').status_code == 200
+            assert all(
+                item['id'] not in created_ids
+                for item in requests.get(f'{API}/animais-perdidos?limit=50').json()['data']
+            )
+            assert admin.get(f'{API}/animais-perdidos/{denied_id}/imagem').status_code == 404
+            preserved_image = admin.get(f'{API}/animais-perdidos/{preserved_id}/imagem')
+            assert preserved_image.status_code == 200
+            assert preserved_image.content == image_bytes
+
+            repeated = admin.patch(
+                f'{API}/admin/animais-perdidos/{denied_id}/aprovacao',
+                json={'decisao': 'Aprovado'},
+            )
+            assert repeated.status_code == 409
+        finally:
+            for animal_id in created_ids:
+                admin.delete(f'{API}/animais-perdidos/{animal_id}')
+            admin.delete(f'{API}/usuarios/{user_id}')
+
+
+class TestProtecoesAprovacaoAnimal:
+    def test_autorizacao_cabecalhos_preview_e_acesso_direto(self):
+        owner, owner_id = get_user_session()
+        other, other_id = get_user_session()
+        admin = get_admin_session()
+        payload = {
+            'nome': f'Pendente-{uuid.uuid4().hex}',
+            'especie': 'Animal silvestre',
+            'descricao': 'Cadastro temporário de teste, ainda não publicado.',
+            'local': 'Local de teste',
+            'data_ocorrido': '2026-10-17',
+            'contato': 'teste@example.invalid',
+            'status': 'Encontrado',
+        }
+        animal_id = None
+        try:
+            created = owner.post(f'{API}/animais-perdidos', data=payload, files={
+                'imagem': ('pendente.png', io.BytesIO(construir_png((20, 90, 150, 255))), 'image/png')
+            })
+            assert created.status_code == 201, created.text
+            animal_id = created.json()['data']['id']
+
+            queue_anon = requests.get(f'{API}/admin/animais-perdidos')
+            queue_user = other.get(f'{API}/admin/animais-perdidos')
+            queue_admin = admin.get(f'{API}/admin/animais-perdidos')
+            for response in (queue_anon, queue_user):
+                assert response.status_code == 403
+                assert response.headers.get('Cache-Control') == 'private, no-store'
+            assert queue_admin.status_code == 200, queue_admin.text
+            assert queue_admin.headers.get('Cache-Control') == 'private, no-store'
+            assert any(row['id'] == animal_id for row in queue_admin.json()['data'])
+
+            for requester in (requests, other):
+                response = requester.patch(
+                    f'{API}/admin/animais-perdidos/{animal_id}/aprovacao',
+                    json={'decisao': 'Aprovado'},
+                )
+                assert response.status_code == 403
+                assert response.headers.get('Cache-Control') == 'private, no-store'
+
+            invalid = admin.patch(
+                f'{API}/admin/animais-perdidos/{animal_id}/aprovacao',
+                json={'decisao': 'talvez'},
+            )
+            assert invalid.status_code == 400
+            assert invalid.headers.get('Cache-Control') == 'private, no-store'
+            missing = admin.patch(
+                f'{API}/admin/animais-perdidos/2147000000/aprovacao',
+                json={'decisao': 'Aprovado'},
+            )
+            assert missing.status_code == 404
+            assert missing.headers.get('Cache-Control') == 'private, no-store'
+
+            image_url = f'{API}/animais-perdidos/{animal_id}/imagem'
+            assert requests.get(image_url).status_code == 404
+            assert other.get(image_url).status_code == 404
+            pending_image = admin.get(image_url)
+            assert pending_image.status_code == 200
+            assert pending_image.headers.get('Cache-Control') == 'private, no-store'
+
+            preview = requests.get(f'{API}/preview/animais-encontrados')
+            assert preview.status_code == 200
+            assert all(row['id'] != animal_id for row in preview.json()['data'])
+            assert requests.get(f'{API}/animais-perdidos/{animal_id}').status_code == 405
+
+            approved = admin.patch(
+                f'{API}/admin/animais-perdidos/{animal_id}/aprovacao',
+                json={'decisao': 'Aprovado'},
+            )
+            assert approved.status_code == 200, approved.text
+            assert approved.headers.get('Cache-Control') == 'private, no-store'
+            repeated = admin.patch(
+                f'{API}/admin/animais-perdidos/{animal_id}/aprovacao',
+                json={'decisao': 'Negado'},
+            )
+            assert repeated.status_code == 409
+            assert repeated.headers.get('Cache-Control') == 'private, no-store'
+        finally:
+            if animal_id is not None:
+                admin.delete(f'{API}/animais-perdidos/{animal_id}')
+            admin.delete(f'{API}/usuarios/{owner_id}')
+            admin.delete(f'{API}/usuarios/{other_id}')
+
+    @pytest.mark.parametrize('decisions', [
+        ('Aprovado', 'Aprovado'),
+        ('Negado', 'Negado'),
+        ('Aprovado', 'Negado'),
+    ])
+    def test_decisoes_concorrentes_tomam_uma_unica_decisao(self, decisions):
+        owner, owner_id = get_user_session()
+        admin_cleanup = get_admin_session()
+        payload = {
+            'nome': f'Concorrente-{uuid.uuid4().hex}',
+            'especie': 'Cachorro',
+            'descricao': 'Cadastro temporário para concorrência.',
+            'local': 'Local de teste',
+            'data_ocorrido': '2026-10-17',
+            'contato': 'teste@example.invalid',
+        }
+        animal_id = None
+        try:
+            created = owner.post(f'{API}/animais-perdidos', data=payload)
+            assert created.status_code == 201, created.text
+            animal_id = created.json()['data']['id']
+            barrier = Barrier(2)
+
+            def decide(decision):
+                session = get_admin_session()
+                barrier.wait(timeout=10)
+                return session.patch(
+                    f'{API}/admin/animais-perdidos/{animal_id}/aprovacao',
+                    json={'decisao': decision},
+                    timeout=20,
+                )
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                responses = list(pool.map(decide, decisions))
+
+            assert sorted(response.status_code for response in responses) == [200, 409]
+            rows = admin_cleanup.get(f'{API}/admin/animais-perdidos').json()['data']
+            surviving = next((row for row in rows if row['id'] == animal_id), None)
+            if surviving is not None:
+                assert surviving['status_aprovacao'] == 'Aprovado'
+            else:
+                assert any(response.status_code == 200 and response.json()['data']['status_aprovacao'] == 'Negado'
+                           for response in responses)
+        finally:
+            if animal_id is not None:
+                admin_cleanup.delete(f'{API}/animais-perdidos/{animal_id}')
+            admin_cleanup.delete(f'{API}/usuarios/{owner_id}')
+
+
 class TestTelasAdminAtualizadas:
     def test_pagina_ajuda_tem_menu_lateral_e_usuarios_tem_sincronizar(self):
         admin_session = get_admin_session()
@@ -605,6 +867,11 @@ class TestTelasAdminAtualizadas:
         assert 'encaminhamento-box' in formulario.text
         assert 'situacao_ocorrencia' in formulario.text
         assert 'ajuda-pedir.js?v=4' in formulario.text
+
+        animais = admin_session.get(f'{BASE_URL}/animais-perdidos/admin')
+        assert animais.status_code == 200, animais.text
+        assert 'Moderação' in animais.text
+        assert 'animais-admin.js?v=2' in animais.text
 
     def test_consulta_de_denuncias_exige_sessao_administrativa(self):
         resposta = requests.get(f'{API}/ajuda')

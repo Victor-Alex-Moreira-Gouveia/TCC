@@ -1,0 +1,104 @@
+services:
+  db:
+    build:
+      context: ./Databases
+      dockerfile: Dockerfile.test-mariadb
+    environment:
+      MARIADB_ROOT_PASSWORD: tcc_test_root_only
+      MARIADB_ROOT_HOST: "%"
+      MARIADB_DATABASE: MausTratosDB
+      MARIADB_USER: tcc_test
+      MARIADB_PASSWORD: tcc_test_only
+    volumes:
+      - approval_test_db:/var/lib/mysql
+    networks:
+      - approval_test_network
+    labels:
+      com.tcc.test_run_id: ${TEST_RUN_ID:?TEST_RUN_ID is required}
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    environment:
+      APP_ENV: testing
+      DATABASE_HOST: db
+      DATABASE_PORT: "3306"
+      DATABASE_USER: tcc_test
+      DATABASE_PASSWORD: tcc_test_only
+      DATABASE_NAME: MausTratosDB
+      ROOT_USERNAME: TCC Isolated Test Admin
+      ROOT_EMAIL: admin@tcc-test.invalid
+      ROOT_PASSWORD: tcc_test_admin_only
+      FLASK_SECRET_KEY: tcc-test-secret-only-0000000000000000000000000000
+      CACHE_ENABLED: "false"
+      BASE_URL: http://app:8080
+    command: ["gunicorn", "--preload", "--bind", "0.0.0.0:8080", "--workers", "2", "wsgi:app"]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - approval_test_network
+    labels:
+      com.tcc.test_run_id: ${TEST_RUN_ID:?TEST_RUN_ID is required}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  test-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    environment:
+      APP_ENV: testing
+      DATABASE_HOST: db
+      DATABASE_PORT: "3306"
+      DATABASE_USER: tcc_test
+      DATABASE_PASSWORD: tcc_test_only
+      DATABASE_NAME: MausTratosDB
+      ROOT_USERNAME: TCC Isolated Test Admin
+      ROOT_EMAIL: admin@tcc-test.invalid
+      ROOT_PASSWORD: tcc_test_admin_only
+      FLASK_SECRET_KEY: tcc-test-secret-only-0000000000000000000000000000
+      CACHE_ENABLED: "false"
+      BASE_URL: http://app:8080
+      TEST_RUN_ID: ${TEST_RUN_ID:?TEST_RUN_ID is required}
+      TEST_DATABASE_ADMIN_URL: mysql+pymysql://root:tcc_test_root_only@db:3306
+    command: ["sleep", "infinity"]
+    depends_on:
+      db:
+        condition: service_healthy
+      app:
+        condition: service_healthy
+    networks:
+      - approval_test_network
+    labels:
+      com.tcc.test_run_id: ${TEST_RUN_ID:?TEST_RUN_ID is required}
+
+volumes:
+  approval_test_db:
+    name: ${APPROVAL_TEST_PROJECT:?APPROVAL_TEST_PROJECT is required}_approval_test_db
+    driver: local
+    labels:
+      com.tcc.test_run_id: ${TEST_RUN_ID:?TEST_RUN_ID is required}
+
+networks:
+  approval_test_network:
+    name: ${APPROVAL_TEST_PROJECT:?APPROVAL_TEST_PROJECT is required}_network
+    driver: bridge
+    internal: true
+    labels:
+      com.tcc.test_run_id: ${TEST_RUN_ID:?TEST_RUN_ID is required}

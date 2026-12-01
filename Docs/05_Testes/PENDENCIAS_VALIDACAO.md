@@ -21,3 +21,33 @@ Esta verificação ainda não foi executada porque o computador Windows/WAMP nã
 - Resultado: `25 passed`.
 - A migração foi verificada em um banco MariaDB descartável, criado só para esta execução. O banco/volume habitual do projeto não foi usado.
 - A verificação Windows 11/WAMP/MySQL permanece pendente e deve ser registrada separadamente quando esse computador estiver disponível.
+
+**Execução anterior do fluxo de aprovação em 29/11/2026:**
+
+- Ambiente: Fedora, Docker Compose temporário e isolado, MariaDB 11.4. A base de teste começou com o schema anterior à moderação e um anúncio legado; o serviço Flask executou a migração no startup.
+- Comando da suíte dentro do container: `BASE_URL=http://127.0.0.1:8081 ./run_integration_tests.sh`.
+- Resultado: `29 passed in 3.11s`.
+- Migração: o anúncio legado ficou `Aprovado`; inserts sem `status_aprovacao` ficaram `Pendente`; a API pública ocultou o pendente e a fila administrativa o retornou.
+- Também foram exercitados os acessos a imagem pendente, aprovação, negação com remoção do registro/imagem, restrição de autorização, interface administrativa e roteamento de denúncias.
+- O ambiente temporário foi removido após a execução. Nenhum `.env` do projeto foi lido ou alterado.
+
+**Revalidação das correções finais em 30/11/2026:**
+
+- Comando: `cd Server && ./run_integration_tests.sh`.
+- Suíte: `test_crud.py`, `test_animal_approval_api.py` e `test_animal_approval_migration.py`.
+- Resultado: `46 passed in 27.71s`; 0 falhas e 0 testes ignorados.
+- Banco: MariaDB `11.4.13-MariaDB-ubu2404`.
+- Projeto temporário: `tcc-approval-test-d40ff7feb5964458aae5402029fdc707`.
+- Preflight confirmado: contexto Docker local Unix; containers, volume e rede tinham os rótulos exclusivos da execução; banco `MausTratosDB`, host `db`, hostname do container conferido, `APP_ENV=testing`, URL `http://app:8080`, rede interna e nenhuma porta publicada.
+- O runner removeu somente os containers, o volume, a rede e as imagens identificadas desse projeto após confirmar a propriedade. Nenhum banco habitual foi usado; `.env` e `.env.local` foram excluídos dos contextos de build, não foram fornecidos aos containers e não foram modificados.
+- A validação Windows 11/WAMP/MySQL continua pendente e não é coberta por este resultado MariaDB.
+
+**Execução Docker mais recente registrada (data não registrada):**
+
+- Comando: `./run_integration_tests.sh`, executado a partir de `Server/`.
+- Suíte: `test_crud.py`, `test_animal_approval_api.py` e `test_animal_approval_migration.py`.
+- Resultado: `53 passed in 5.48s`.
+- Banco: MariaDB `11.4.13-MariaDB-ubu2404`.
+- Projeto temporário: `tcc-approval-test-9b13dbd0583b462485c1b815faf6a1b8`.
+- O preflight isolado foi aprovado; após a suíte, o runner removeu os containers, o volume, a rede e as imagens desse projeto temporário.
+- A data exata da execução não foi registrada. Os resultados anteriores acima foram mantidos como histórico.

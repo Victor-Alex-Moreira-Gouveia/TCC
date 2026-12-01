@@ -1,0 +1,25 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+COPY requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Explicit copies keep ignored local files (including any .env variant) out of
+# the image even when they exist in the source checkout.
+COPY config ./config
+COPY controllers ./controllers
+COPY models ./models
+COPY services ./services
+COPY static ./static
+COPY templates ./templates
+COPY test_crud.py test_animal_approval_api.py test_animal_approval_migration.py test_preflight.py utils.py main.py wsgi.py ./
+
+RUN groupadd --system --gid 10001 tccapp \
+    && useradd --system --uid 10001 --gid tccapp --home-dir /app --no-create-home tccapp \
+    && chown -R tccapp:tccapp /app
+
+USER tccapp

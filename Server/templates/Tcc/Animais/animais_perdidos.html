@@ -48,13 +48,16 @@
                 <i class="bi bi-plus-circle-fill"></i>
                 <div>
                     <h2>Cadastrar animal</h2>
-                    <p>Entre na sua conta para publicar e gerenciar o status do seu animal.</p>
+                    <p>Entre na sua conta para enviar um cadastro e acompanhar o status do seu animal.</p>
                 </div>
             </div>
 
             <div id="animal-alert" class="alert d-none" role="alert"></div>
 
             {% if session.get('role') in ('admin', 'user') and session.get('usuario_id') is not none %}
+            <div class="alert alert-info" role="status">
+                Depois do envio, o cadastro ficará pendente até a análise do administrador. Ele só será publicado se aprovado.
+            </div>
             <form id="formAnimalPerdido" enctype="multipart/form-data">
                 <div class="row g-3">
                     <div class="col-md-6">
@@ -139,7 +142,7 @@
                         </button>
 
                         <button type="submit" id="animal-submit" class="btn btn-animals">
-                            <i class="bi bi-send-fill me-1"></i> Publicar cadastro
+                            <i class="bi bi-send-fill me-1"></i> Enviar para aprovação
                         </button>
                     </div>
                 </div>
@@ -157,7 +160,7 @@
             <div class="animal-recent-heading">
                 <div>
                     <h2>Publicações recentes</h2>
-                    <p>As publicações mais recentes aparecem aqui.</p>
+                    <p>Aqui aparecem os cadastros aprovados mais recentemente.</p>
                 </div>
                 <a href="/animais-perdidos/publicacoes" class="btn btn-animals-outline">
                     Ver todas
@@ -180,6 +183,6 @@
         <small>Proteja • Respeite • Ame</small>
     </footer>
 
-    <script src="{{ url_for('static', filename='js/animais-perdidos.js', v='1') }}"></script>
+    <script src="{{ url_for('static', filename='js/animais-perdidos.js', v='2') }}"></script>
 </body>
 </html>

@@ -167,7 +167,7 @@
         event.preventDefault();
 
         submit.disabled = true;
-        submit.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Publicando...';
+        submit.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Enviando...';
 
         try {
             const formData = new FormData(form);
@@ -200,7 +200,7 @@
             );
         } finally {
             submit.disabled = false;
-            submit.innerHTML = '<i class="bi bi-send-fill me-1"></i> Publicar cadastro';
+            submit.innerHTML = '<i class="bi bi-send-fill me-1"></i> Enviar para aprovação';
         }
     });
 

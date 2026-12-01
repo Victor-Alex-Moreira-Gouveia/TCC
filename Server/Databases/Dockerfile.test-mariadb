@@ -1,0 +1,4 @@
+FROM mariadb:11.4
+
+COPY MariaDB_MauTratos.sql /docker-entrypoint-initdb.d/001-schema.sql
+RUN chmod 0444 /docker-entrypoint-initdb.d/001-schema.sql

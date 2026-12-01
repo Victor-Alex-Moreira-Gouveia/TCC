@@ -1,7 +1,7 @@
 from datetime import date
 from sqlalchemy.exc import SQLAlchemyError
 
-from flask import Blueprint, request, session, send_file
+from flask import Blueprint, current_app, request, session, send_file
 from io import BytesIO
 
 from models.animais_perdidos import (
@@ -12,6 +12,7 @@ from models.animais_perdidos import (
     atualizar_animal,
     excluir_animal,
     marcar_animal_encontrado,
+    decidir_aprovacao_animal,
 )
 from utils import success_response, error_response
 
@@ -99,6 +100,17 @@ def _admin_only():
     return session.get("role") == "admin"
 
 
+def _private_no_store(response):
+    response = current_app.make_response(response)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+def _database_error(log_message, public_message):
+    current_app.logger.exception(log_message)
+    return error_response(public_message, "DB_ERROR", status=500)
+
+
 @animais_perdidos_bp.route("/animais-perdidos", methods=["GET"])
 def get_animais_perdidos():
     try:
@@ -109,15 +121,11 @@ def get_animais_perdidos():
             session.get("usuario_id")
             if session.get("role") in ("admin", "user") else None
         )
-        rows = listar_animais(limite, current_user_id)
+        rows = listar_animais(limite, current_user_id, status_aprovacao="Aprovado")
         return success_response(rows)
-    except SQLAlchemyError as exc:
-        return error_response(
-            "Não foi possível carregar os animais.",
-            "DB_ERROR",
-            str(exc),
-            500
-        )
+    except SQLAlchemyError:
+        return _database_error("Falha ao carregar a listagem pública de animais.",
+                               "Não foi possível carregar os animais.")
 
 
 @animais_perdidos_bp.route("/preview/animais-encontrados", methods=["GET"])
@@ -143,13 +151,57 @@ def get_animais_encontrados_preview():
                 ),
             })
         return success_response(preview)
-    except SQLAlchemyError as exc:
-        return error_response(
-            "Não foi possível carregar os animais encontrados.",
-            "DB_ERROR",
-            str(exc),
-            500
-        )
+    except SQLAlchemyError:
+        return _database_error("Falha ao carregar o preview de animais encontrados.",
+                               "Não foi possível carregar os animais encontrados.")
+
+
+@animais_perdidos_bp.route("/admin/animais-perdidos", methods=["GET"])
+def get_animais_perdidos_admin():
+    if not _admin_only():
+        return _private_no_store(error_response("Acesso não autorizado.", "UNAUTHORIZED", status=403))
+    try:
+        rows = listar_animais(status_aprovacao=None)
+        return _private_no_store(success_response(rows))
+    except SQLAlchemyError:
+        return _private_no_store(_database_error(
+            "Falha ao carregar a fila administrativa de animais.",
+            "Não foi possível carregar os animais."
+        ))
+
+
+@animais_perdidos_bp.route(
+    "/admin/animais-perdidos/<int:animal_id>/aprovacao", methods=["PATCH"]
+)
+def patch_aprovacao_animal(animal_id):
+    if not _admin_only():
+        return _private_no_store(error_response("Acesso não autorizado.", "UNAUTHORIZED", status=403))
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _private_no_store(error_response(
+            "Envie um objeto JSON com a decisão.", "VALIDATION_ERROR", status=400
+        ))
+    decisao = payload.get("decisao")
+    if decisao not in ("Aprovado", "Negado"):
+        return _private_no_store(error_response(
+            "Escolha aprovar ou negar a solicitação.", "VALIDATION_ERROR", status=400
+        ))
+    try:
+        resultado, animal = decidir_aprovacao_animal(animal_id, decisao)
+        if resultado == "approved":
+            return _private_no_store(success_response(animal, "Solicitação aprovada e publicada."))
+        if resultado == "rejected":
+            return _private_no_store(success_response(animal, "Solicitação negada e excluída."))
+        if resultado == "already_decided":
+            return _private_no_store(error_response(
+                "Esta solicitação já foi decidida.", "ALREADY_DECIDED", status=409
+            ))
+        return _private_no_store(error_response("Animal não encontrado.", "NOT_FOUND", status=404))
+    except SQLAlchemyError:
+        return _private_no_store(_database_error(
+            "Falha ao decidir a solicitação de animal.",
+            "Não foi possível decidir a solicitação."
+        ))
 
 
 @animais_perdidos_bp.route("/animais-perdidos", methods=["POST"])
@@ -188,16 +240,12 @@ def post_animal_perdido():
         )
         return success_response(
             animal,
-            "Animal cadastrado com sucesso!",
+            "Solicitação enviada. Ela ficará pendente até a análise do administrador.",
             201
         )
-    except SQLAlchemyError as exc:
-        return error_response(
-            "Não foi possível salvar o cadastro.",
-            "DB_ERROR",
-            str(exc),
-            500
-        )
+    except SQLAlchemyError:
+        return _database_error("Falha ao salvar solicitação de animal.",
+                               "Não foi possível salvar o cadastro.")
 
 
 @animais_perdidos_bp.route(
@@ -231,18 +279,20 @@ def patch_status_animal_perdido(animal_id):
                 "FORBIDDEN",
                 status=403
             )
+        if outcome == "not_published":
+            return error_response(
+                "A publicação ainda aguarda aprovação administrativa.",
+                "NOT_PUBLISHED",
+                status=409
+            )
         return error_response(
             "Esta publicação já está marcada como encontrada.",
             "ALREADY_FOUND",
             status=409
         )
-    except SQLAlchemyError as exc:
-        return error_response(
-            "Não foi possível atualizar a publicação.",
-            "DB_ERROR",
-            str(exc),
-            500
-        )
+    except SQLAlchemyError:
+        return _database_error("Falha ao atualizar estado da publicação de animal.",
+                               "Não foi possível atualizar a publicação.")
 
 
 
@@ -252,28 +302,31 @@ def patch_status_animal_perdido(animal_id):
     methods=["GET"]
 )
 def imagem_animal(animal_id):
+    admin = _admin_only()
     try:
-        imagem = obter_imagem_animal(animal_id)
+        imagem = obter_imagem_animal(animal_id, permitir_pendente=admin)
         if not imagem:
-            return error_response(
+            response = error_response(
                 "Imagem não encontrada.",
                 "NOT_FOUND",
                 status=404
             )
+            return _private_no_store(response) if admin else response
 
         blob, mime = imagem
-        return send_file(
+        response = send_file(
             BytesIO(blob),
             mimetype=mime,
-            max_age=3600
+            max_age=None if admin else 3600
         )
-    except SQLAlchemyError as exc:
-        return error_response(
-            "Não foi possível carregar a imagem.",
-            "DB_ERROR",
-            str(exc),
-            500
-        )
+        if admin:
+            # Never let an admin's view of a pending photo enter a shared cache.
+            response.headers["Cache-Control"] = "private, no-store"
+        return _private_no_store(response) if admin else response
+    except SQLAlchemyError:
+        response = _database_error("Falha ao carregar imagem de animal.",
+                                   "Não foi possível carregar a imagem.")
+        return _private_no_store(response) if admin else response
 
 
 @animais_perdidos_bp.route(
@@ -282,19 +335,25 @@ def imagem_animal(animal_id):
 )
 def put_animal_perdido(animal_id):
     if not _admin_only():
-        return error_response(
+        return _private_no_store(error_response(
             "Acesso não autorizado.",
             "UNAUTHORIZED",
             status=401
-        )
+        ))
 
-    existente = buscar_animal(animal_id)
+    try:
+        existente = buscar_animal(animal_id)
+    except SQLAlchemyError:
+        return _private_no_store(_database_error(
+            "Falha ao consultar animal para edição administrativa.",
+            "Não foi possível carregar o cadastro."
+        ))
     if not existente:
-        return error_response(
+        return _private_no_store(error_response(
             "Animal não encontrado.",
             "NOT_FOUND",
             status=404
-        )
+        ))
 
     dados, erros = _validar_campos(request.form)
 
@@ -310,12 +369,12 @@ def put_animal_perdido(animal_id):
             erros["imagem"] = erro_imagem
 
     if erros:
-        return error_response(
+        return _private_no_store(error_response(
             "Verifique os campos da edição.",
             "VALIDATION_ERROR",
             erros,
             400
-        )
+        ))
 
     dados["autor"] = existente["autor"]
 
@@ -328,17 +387,15 @@ def put_animal_perdido(animal_id):
             alterar_imagem=alterar_imagem,
             remover_imagem=remover_imagem
         )
-        return success_response(
+        return _private_no_store(success_response(
             atualizado,
             "Cadastro atualizado com sucesso."
-        )
-    except SQLAlchemyError as exc:
-        return error_response(
-            "Não foi possível atualizar o cadastro.",
-            "DB_ERROR",
-            str(exc),
-            500
-        )
+        ))
+    except SQLAlchemyError:
+        return _private_no_store(_database_error(
+            "Falha ao atualizar cadastro de animal.",
+            "Não foi possível atualizar o cadastro."
+        ))
 
 
 @animais_perdidos_bp.route(
@@ -347,24 +404,22 @@ def put_animal_perdido(animal_id):
 )
 def delete_animal_perdido(animal_id):
     if not _admin_only():
-        return error_response(
+        return _private_no_store(error_response(
             "Acesso não autorizado.",
             "UNAUTHORIZED",
             status=401
-        )
+        ))
 
     try:
         if not excluir_animal(animal_id):
-            return error_response(
+            return _private_no_store(error_response(
                 "Animal não encontrado.",
                 "NOT_FOUND",
                 status=404
-            )
-        return "", 204
-    except SQLAlchemyError as exc:
-        return error_response(
-            "Não foi possível excluir o cadastro.",
-            "DB_ERROR",
-            str(exc),
-            500
-        )
+            ))
+        return _private_no_store(("", 204))
+    except SQLAlchemyError:
+        return _private_no_store(_database_error(
+            "Falha ao excluir cadastro de animal.",
+            "Não foi possível excluir o cadastro."
+        ))
