@@ -72,6 +72,10 @@ erDiagram
         DATETIME criado_em
     }
 
+    ANIMAIS_PERDIDOS_NEGADOS {
+        INTEGER animal_id PK
+    }
+
     NOTICIAS ||--o{ COMENTARIOS_NOTICIAS : recebe
     USUARIOS ||--o{ COMENTARIOS_NOTICIAS : escreve
     NOTICIAS ||--o{ CURTIDAS_NOTICIAS : recebe
@@ -189,6 +193,14 @@ Há uma restrição UNIQUE composta em (`noticia_id`, `usuario_id`), que impede 
 
 O backend define `autor` e `usuario_id` a partir da sessão autenticada ao criar uma publicação. O endpoint de mudança de status também compara o identificador da sessão com `usuario_id`.
 
+### 3.7 `animais_perdidos_negados`
+
+| Campo | Tipo | Regra | Descrição |
+|---|---|---|---|
+| `animal_id` | INT | PK, sem auto incremento | Identificador de uma solicitação negada e excluída. |
+
+A tabela guarda somente o identificador, sem dados pessoais ou imagem. Ela permite responder com conflito quando duas decisões administrativas concorrentes tentam decidir a mesma solicitação e uma negação já removeu o anúncio. Não há chave estrangeira para `animais_perdidos`, pois o registro original é removido na negação.
+
 ## 4. Fluxos de gravação e leitura
 
 ### 4.1 Denúncia e prevenção de duplicidade
@@ -229,6 +241,8 @@ O controle ocorre no backend. Esconder ou mostrar um botão na interface não su
 ### 4.3 Aprovar uma solicitação de publicação
 
 Novos anúncios são gravados como `Pendente`. A listagem pública, os previews e as imagens retornam apenas anúncios `Aprovado`. O administrador consulta a fila privada, aprova a publicação ou a nega; negar exclui a linha e sua imagem. Na migração, anúncios existentes recebem `Aprovado` para preservar sua visibilidade. `status_aprovacao` é separado de `status`, que continua representando “Perdido” ou “Encontrado”.
+
+A inicialização confere `status_aprovacao` antes de concluir. Se a coluna não existir, ela é criada como `VARCHAR(20) NOT NULL`, os registros legados recebem `Aprovado` e o padrão para novos registros passa a `Pendente`. Se a coluna já tiver tipo ou nulabilidade incompatíveis, a inicialização falha sem converter valores. Um default antigo pode ser ajustado para `Pendente` sem regravar os valores existentes.
 
 ### 4.4 Encaminhamento informativo de denúncias
 

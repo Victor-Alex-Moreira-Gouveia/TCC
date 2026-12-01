@@ -1,3 +1,4 @@
+import logging
 import os
 from pathlib import Path
 
@@ -5,6 +6,8 @@ from dotenv import load_dotenv
 from sqlalchemy import URL, create_engine, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import scoped_session, sessionmaker
+
+logger = logging.getLogger(__name__)
 
 # Use paths rooted at the project so startup works from either the repository
 # root or Server/. A local profile can override the Docker .env without changing
@@ -71,6 +74,82 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+class AnimalApprovalSchemaMigrationError(RuntimeError):
+    """A migração obrigatória de moderação não pôde ser concluída."""
+
+
+def _ensure_animal_approval_schema(conn):
+    try:
+        _apply_animal_approval_schema(conn)
+    except AnimalApprovalSchemaMigrationError:
+        raise
+    except Exception as exc:
+        raise AnimalApprovalSchemaMigrationError(
+            "A migração do schema de aprovação não foi concluída."
+        ) from exc
+
+
+def _apply_animal_approval_schema(conn):
+    """Add the moderation column without rewriting incompatible legacy data."""
+    columns = conn.execute(text('SHOW COLUMNS FROM animais_perdidos')).fetchall()
+    approval_column = next((row for row in columns if row[0] == 'status_aprovacao'), None)
+
+    if approval_column is None:
+        # Existing rows are intentionally published during this one-time add.
+        conn.execute(text(
+            "ALTER TABLE animais_perdidos ADD COLUMN status_aprovacao "
+            "VARCHAR(20) NOT NULL DEFAULT 'Aprovado'"
+        ))
+        columns = conn.execute(text('SHOW COLUMNS FROM animais_perdidos')).fetchall()
+        approval_column = next((row for row in columns if row[0] == 'status_aprovacao'), None)
+
+    if approval_column is None:
+        raise RuntimeError('A coluna status_aprovacao não foi criada.')
+
+    column_type = str(approval_column[1]).strip().lower()
+    nullable = str(approval_column[2]).strip().upper() != 'NO'
+    extra = str(approval_column[5] or '').upper()
+    generated_column = (
+        'VIRTUAL GENERATED' in extra
+        or 'STORED GENERATED' in extra
+        or extra.startswith('GENERATED')
+    )
+    if column_type != 'varchar(20)' or nullable or generated_column:
+        nullable_value = 'YES' if nullable else 'NO'
+        raise RuntimeError(
+            'Schema incompatível em animais_perdidos.status_aprovacao: '
+            'esperado VARCHAR(20) NOT NULL sem coluna gerada; '
+            f'encontrado tipo={approval_column[1]}, nulo={nullable_value}, '
+            f'extra={extra or "(vazio)"}; nenhuma conversão foi feita.'
+        )
+
+    if approval_column[4] != 'Pendente':
+        # Change only the default; preserve the existing type and stored values.
+        conn.execute(text(
+            "ALTER TABLE animais_perdidos ALTER COLUMN status_aprovacao "
+            "SET DEFAULT 'Pendente'"
+        ))
+
+    verified_columns = conn.execute(text('SHOW COLUMNS FROM animais_perdidos')).fetchall()
+    verified = next((row for row in verified_columns if row[0] == 'status_aprovacao'), None)
+    if (
+        verified is None
+        or str(verified[1]).strip().lower() != 'varchar(20)'
+        or str(verified[2]).strip().upper() != 'NO'
+        or verified[4] != 'Pendente'
+    ):
+        raise RuntimeError(
+            'Verificação final de animais_perdidos.status_aprovacao falhou.'
+        )
+
+    conn.execute(text(
+        'CREATE TABLE IF NOT EXISTS animais_perdidos_negados ('
+        'animal_id INT NOT NULL PRIMARY KEY'
+        ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+    ))
+
 
 def ensure_ajuda_schema():
     """Realiza migrações seguras: garante colunas novas, seed de notícias e descarta colunas/tabelas abandonadas."""
@@ -239,6 +318,7 @@ def ensure_ajuda_schema():
             except Exception as exc:
                 print(f'Alerta de schema Ajuda (idempotência): {exc}')
 
+            _ensure_animal_approval_schema(conn)
             try:
                 cols_animais = conn.execute(text('SHOW COLUMNS FROM animais_perdidos')).fetchall()
                 existing_animais = {row[0] for row in cols_animais}
@@ -254,6 +334,8 @@ def ensure_ajuda_schema():
                     ))
             except Exception as exc:
                 print(f'Alerta de schema Animais Perdidos (proprietário): {exc}')
+    except AnimalApprovalSchemaMigrationError:
+        raise
     except Exception as exc:
         print(f'Alerta geral de migração: {exc}')
 
@@ -269,6 +351,9 @@ def init_db_schema(Base=None):
         ensure_ajuda_schema()
         print('Migração automática: Tabelas sincronizadas com sucesso.')
         print('Schema: modelo Animais Perdidos carregado.')
+    except AnimalApprovalSchemaMigrationError as exc:
+        logger.exception('A inicialização foi interrompida por falha na migração obrigatória de aprovação.')
+        raise RuntimeError('A aplicação não pode iniciar com o schema atual.') from exc
     except Exception as exc:
         print(f'Alerta de migração (inicialização rápida): {exc}')
         print(f'Alerta de schema Animais Perdidos: {exc}')

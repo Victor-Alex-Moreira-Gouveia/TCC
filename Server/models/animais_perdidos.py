@@ -1,4 +1,15 @@
-from sqlalchemy import String, Text, Date, DateTime, LargeBinary, func, select, update
+from sqlalchemy import (
+    Date,
+    DateTime,
+    Integer,
+    LargeBinary,
+    String,
+    Text,
+    delete,
+    func,
+    select,
+    update,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from config.config import get_db
@@ -28,6 +39,9 @@ class AnimalPerdido(Base):
     status: Mapped[str] = mapped_column(
         String(30), nullable=False, default="Perdido"
     )
+    status_aprovacao: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="Pendente", server_default="Pendente"
+    )
     autor: Mapped[str] = mapped_column(
         String(150), nullable=False, default="Visitante"
     )
@@ -35,6 +49,14 @@ class AnimalPerdido(Base):
     criado_em: Mapped[DateTime] = mapped_column(
         DateTime, nullable=False, server_default=func.now()
     )
+
+
+class AnimalPerdidoNegado(Base):
+    """Tombstone sem dados pessoais para reconhecer uma decisão de negação."""
+
+    __tablename__ = "animais_perdidos_negados"
+
+    animal_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
 
 
 def _to_dict(row, current_user_id=None):
@@ -49,6 +71,7 @@ def _to_dict(row, current_user_id=None):
         "contato": row.contato,
         "tem_imagem": bool(row.imagem_blob),
         "status": row.status,
+        "status_aprovacao": row.status_aprovacao,
         "autor": row.autor,
         "criado_em": row.criado_em.isoformat() if row.criado_em else "",
     }
@@ -59,12 +82,15 @@ def _to_dict(row, current_user_id=None):
     return result
 
 
-def listar_animais(limit=None, current_user_id=None, status=None):
+def listar_animais(limit=None, current_user_id=None, status=None,
+                   status_aprovacao="Aprovado"):
     db = next(get_db())
     try:
         stmt = select(AnimalPerdido)
         if status:
             stmt = stmt.where(AnimalPerdido.status == status)
+        if status_aprovacao is not None:
+            stmt = stmt.where(AnimalPerdido.status_aprovacao == status_aprovacao)
         stmt = stmt.order_by(AnimalPerdido.criado_em.desc())
         if limit:
             stmt = stmt.limit(limit)
@@ -83,11 +109,12 @@ def buscar_animal(animal_id):
         db.close()
 
 
-def obter_imagem_animal(animal_id):
+def obter_imagem_animal(animal_id, permitir_pendente=False):
     db = next(get_db())
     try:
         row = db.get(AnimalPerdido, animal_id)
-        if not row or not row.imagem_blob:
+        if (not row or not row.imagem_blob
+                or (not permitir_pendente and row.status_aprovacao != "Aprovado")):
             return None
         return row.imagem_blob, (row.imagem_mime or "image/jpeg")
     finally:
@@ -99,6 +126,7 @@ def cadastrar_animal(dados, imagem_blob=None, imagem_mime=None):
     try:
         row = AnimalPerdido(
             **dados,
+            status_aprovacao="Pendente",
             imagem_blob=imagem_blob,
             imagem_mime=imagem_mime
         )
@@ -150,6 +178,9 @@ def excluir_animal(animal_id):
         db.delete(row)
         db.commit()
         return True
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 
@@ -164,6 +195,7 @@ def marcar_animal_encontrado(animal_id, usuario_id):
                 AnimalPerdido.id == animal_id,
                 AnimalPerdido.usuario_id == str(usuario_id),
                 AnimalPerdido.status == "Perdido",
+                AnimalPerdido.status_aprovacao == "Aprovado",
             )
             .values(status="Encontrado")
         )
@@ -180,6 +212,57 @@ def marcar_animal_encontrado(animal_id, usuario_id):
             return "forbidden", None
         if row.status == "Encontrado":
             return "already_found", _to_dict(row)
+        if row.status_aprovacao != "Aprovado":
+            return "not_published", None
+        return "not_found", None
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def decidir_aprovacao_animal(animal_id, decisao):
+    """Aplica uma única decisão condicional e registra tombstone de negação."""
+    if decisao not in ("Aprovado", "Negado"):
+        raise ValueError("Decisão de aprovação inválida.")
+
+    db = next(get_db())
+    try:
+        if decisao == "Aprovado":
+            result = db.execute(
+                update(AnimalPerdido)
+                .where(
+                    AnimalPerdido.id == animal_id,
+                    AnimalPerdido.status_aprovacao == "Pendente",
+                )
+                .values(status_aprovacao="Aprovado")
+                .execution_options(synchronize_session=False)
+            )
+            if result.rowcount == 1:
+                db.commit()
+                row = db.get(AnimalPerdido, animal_id)
+                return "approved", _to_dict(row)
+        else:
+            result = db.execute(
+                delete(AnimalPerdido).where(
+                    AnimalPerdido.id == animal_id,
+                    AnimalPerdido.status_aprovacao == "Pendente",
+                )
+            )
+            if result.rowcount == 1:
+                db.add(AnimalPerdidoNegado(animal_id=animal_id))
+                db.commit()
+                return "rejected", {"id": animal_id, "status_aprovacao": "Negado"}
+
+        # A zero rowcount may mean an earlier decision won or the ID never
+        # existed. The tombstone distinguishes a previous rejection from 404.
+        db.rollback()
+        row = db.get(AnimalPerdido, animal_id)
+        if row:
+            return "already_decided", _to_dict(row)
+        if db.get(AnimalPerdidoNegado, animal_id):
+            return "already_decided", {"id": animal_id, "status_aprovacao": "Negado"}
         return "not_found", None
     except Exception:
         db.rollback()

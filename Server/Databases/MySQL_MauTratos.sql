@@ -44,10 +44,16 @@ CREATE TABLE animais_perdidos (
     imagem_blob LONGBLOB NULL,
     imagem_mime VARCHAR(100) NULL,
     status VARCHAR(30) NOT NULL DEFAULT 'Perdido',
+    status_aprovacao VARCHAR(20) NOT NULL DEFAULT 'Pendente',
     autor VARCHAR(150) NOT NULL DEFAULT 'Visitante',
     usuario_id VARCHAR(64) NULL,
     criado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     INDEX ix_animais_perdidos_usuario_id (usuario_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Registro mínimo para reconhecer uma negação já decidida após excluir o anúncio.
+CREATE TABLE animais_perdidos_negados (
+    animal_id INT PRIMARY KEY
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Tabela de Comentários em Notícias
