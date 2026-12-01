@@ -178,7 +178,7 @@ def test_coluna_incompativel_interrompe_sem_converter_dados(scratch_schema):
             "VARCHAR(50) NULL DEFAULT 'incompatível'"
         ))
 
-    with pytest.raises(RuntimeError, match="schema atual"):
+    with pytest.raises(RuntimeError, match="migração obrigatória de aprovação"):
         app_config.init_db_schema(Base)
 
     column = approval_column(scratch_schema)
@@ -193,14 +193,20 @@ def test_coluna_incompativel_interrompe_sem_converter_dados(scratch_schema):
 
 def test_falha_de_migracao_impede_inicializacao(scratch_schema, monkeypatch, caplog):
     create_tables(scratch_schema)
+    secondary_calls = []
 
     def fail_migration(_connection):
         raise app_config.AnimalApprovalSchemaMigrationError("synthetic migration failure")
 
     monkeypatch.setattr(app_config, "_ensure_animal_approval_schema", fail_migration)
-    with pytest.raises(RuntimeError, match="schema atual"):
+    monkeypatch.setattr(
+        app_config, "ensure_ajuda_schema", lambda: secondary_calls.append("called")
+    )
+    with pytest.raises(RuntimeError, match="migração obrigatória de aprovação"):
         app_config.init_db_schema(Base)
     assert "inicialização foi interrompida" in caplog.text
+    assert any(record.exc_info for record in caplog.records)
+    assert secondary_calls == []
 
 
 
@@ -250,10 +256,15 @@ def test_create_all_failure_never_skips_approval_migration_silently(monkeypatch)
     assert migration_calls == []
 
 
-def test_successful_create_all_calls_ensure_schema_afterward(monkeypatch):
+def test_inicializacao_executa_create_all_migracao_e_migracoes_secundarias_em_ordem(monkeypatch):
     calls = []
     monkeypatch.setattr(
         Base.metadata, "create_all", lambda *, bind: calls.append("create_all")
+    )
+    monkeypatch.setattr(
+        app_config,
+        "_run_animal_approval_schema_migration",
+        lambda: calls.append("animal_approval"),
     )
     monkeypatch.setattr(
         app_config, "ensure_ajuda_schema", lambda: calls.append("ensure_ajuda_schema")
@@ -261,7 +272,53 @@ def test_successful_create_all_calls_ensure_schema_afterward(monkeypatch):
 
     app_config.init_db_schema(Base)
 
-    assert calls == ["create_all", "ensure_ajuda_schema"]
+    assert calls == ["create_all", "animal_approval", "ensure_ajuda_schema"]
+
+
+def test_falha_ao_abrir_transacao_da_migracao_obrigatoria_interrompe_inicializacao(
+    monkeypatch, caplog
+):
+    class BrokenEngine:
+        def begin(self):
+            raise RuntimeError("approval connection unavailable")
+
+    secondary_calls = []
+    monkeypatch.setattr(Base.metadata, "create_all", lambda *, bind: None)
+    monkeypatch.setattr(app_config, "engine", BrokenEngine())
+    monkeypatch.setattr(
+        app_config, "ensure_ajuda_schema", lambda: secondary_calls.append("called")
+    )
+
+    with pytest.raises(RuntimeError, match="migração obrigatória de aprovação") as error:
+        app_config.init_db_schema(Base)
+
+    assert isinstance(error.value.__cause__, app_config.AnimalApprovalSchemaMigrationError)
+    assert "approval connection unavailable" in caplog.text
+    assert any(record.exc_info for record in caplog.records)
+    assert secondary_calls == []
+
+
+def test_falha_secundaria_nao_impede_migracao_obrigatoria_ja_executada(
+    monkeypatch, capsys
+):
+    calls = []
+    monkeypatch.setattr(Base.metadata, "create_all", lambda *, bind: calls.append("create_all"))
+    monkeypatch.setattr(
+        app_config,
+        "_run_animal_approval_schema_migration",
+        lambda: calls.append("animal_approval"),
+    )
+
+    def fail_secondary_migrations():
+        calls.append("ensure_ajuda_schema")
+        raise RuntimeError("unrelated secondary migration failure")
+
+    monkeypatch.setattr(app_config, "ensure_ajuda_schema", fail_secondary_migrations)
+
+    app_config.init_db_schema(Base)
+
+    assert calls == ["create_all", "animal_approval", "ensure_ajuda_schema"]
+    assert "unrelated secondary migration failure" in capsys.readouterr().out
 
 
 def tombstone_schema(engine):

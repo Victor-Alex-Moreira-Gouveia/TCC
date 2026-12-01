@@ -91,6 +91,19 @@ def _ensure_animal_approval_schema(conn):
         ) from exc
 
 
+def _run_animal_approval_schema_migration():
+    """Run the required approval migration in its own transaction."""
+    try:
+        with engine.begin() as conn:
+            _ensure_animal_approval_schema(conn)
+    except AnimalApprovalSchemaMigrationError:
+        raise
+    except Exception as exc:
+        raise AnimalApprovalSchemaMigrationError(
+            "A migração do schema de aprovação não foi concluída."
+        ) from exc
+
+
 def _apply_animal_approval_schema(conn):
     """Add the moderation column without rewriting incompatible legacy data."""
     columns = conn.execute(text('SHOW COLUMNS FROM animais_perdidos')).fetchall()
@@ -369,7 +382,6 @@ def ensure_ajuda_schema():
             except Exception as exc:
                 print(f'Alerta de schema Ajuda (idempotência): {exc}')
 
-            _ensure_animal_approval_schema(conn)
             try:
                 cols_animais = conn.execute(text('SHOW COLUMNS FROM animais_perdidos')).fetchall()
                 existing_animais = {row[0] for row in cols_animais}
@@ -391,7 +403,7 @@ def ensure_ajuda_schema():
         print(f'Alerta geral de migração: {exc}')
 
 def init_db_schema(Base=None):
-    """Cria o schema ORM e, somente depois, executa as migrações adicionais."""
+    """Prepara o schema ORM e aprovação antes das migrações secundárias."""
     try:
         if Base is None:
             from models import Base as BaseModel
@@ -406,12 +418,17 @@ def init_db_schema(Base=None):
         ) from exc
 
     try:
+        _run_animal_approval_schema_migration()
+    except AnimalApprovalSchemaMigrationError as exc:
+        logger.exception('A inicialização foi interrompida por falha na migração obrigatória de aprovação.')
+        raise RuntimeError(
+            'A aplicação não pode iniciar porque a migração obrigatória de aprovação falhou.'
+        ) from exc
+
+    try:
         ensure_ajuda_schema()
         print('Migração automática: Tabelas sincronizadas com sucesso.')
         print('Schema: modelo Animais Perdidos carregado.')
-    except AnimalApprovalSchemaMigrationError as exc:
-        logger.exception('A inicialização foi interrompida por falha na migração obrigatória de aprovação.')
-        raise RuntimeError('A aplicação não pode iniciar com o schema atual.') from exc
     except Exception as exc:
         print(f'Alerta de migração (inicialização rápida): {exc}')
         print(f'Alerta de schema Animais Perdidos: {exc}')
