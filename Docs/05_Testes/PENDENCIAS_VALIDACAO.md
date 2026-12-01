@@ -51,3 +51,15 @@ Esta verificação ainda não foi executada porque o computador Windows/WAMP nã
 - Projeto temporário: `tcc-approval-test-9b13dbd0583b462485c1b815faf6a1b8`.
 - O preflight isolado foi aprovado; após a suíte, o runner removeu os containers, o volume, a rede e as imagens desse projeto temporário.
 - A data exata da execução não foi registrada. Os resultados anteriores acima foram mantidos como histórico.
+
+**Validação final da inicialização do schema em 01/12/2026:**
+
+- Branch de validação: `codex/schema-init-validation-final`, baseada em `origin/main` no commit `e606241434fe5c1c5be955355bafb444e1cf041a`.
+- Comando: `./run_integration_tests.sh`, executado a partir de `Server/`.
+- Suíte: `test_crud.py`, `test_animal_approval_api.py` e `test_animal_approval_migration.py`.
+- Resultado: `64 passed in 7.68s`.
+- Banco: MariaDB `11.4.13-MariaDB-ubu2404`.
+- Projeto temporário: `tcc-approval-test-46b1ac3d6a42402381db03a0cf0dadb4`.
+- O preflight estático e o de colisão foram aprovados; o preflight em execução confirmou banco e volume exclusivos, rede interna e ausência de portas publicadas.
+- A verificação de limpeza confirmou a propriedade dos recursos e o runner removeu os containers, o volume, a rede e as imagens desse projeto temporário.
+- A validação Windows 11/WAMP/MySQL permanece pendente. As execuções anteriores foram mantidas acima como histórico.
