@@ -149,6 +149,57 @@ def _apply_animal_approval_schema(conn):
         'animal_id INT NOT NULL PRIMARY KEY'
         ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
     ))
+    _validate_animal_approval_denials_table(conn)
+
+
+def _validate_animal_approval_denials_table(conn):
+    table_name = "animais_perdidos_negados"
+    table_engine = conn.execute(text(
+        "SELECT ENGINE FROM information_schema.TABLES "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name"
+    ), {"table_name": table_name}).scalar_one_or_none()
+    if table_engine is None:
+        raise AnimalApprovalSchemaMigrationError(
+            f"A tabela {table_name} não existe após a criação."
+        )
+
+    column = conn.execute(text(
+        "SELECT DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY "
+        "FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name "
+        "AND COLUMN_NAME = 'animal_id'"
+    ), {"table_name": table_name}).one_or_none()
+    if column is None:
+        raise AnimalApprovalSchemaMigrationError(
+            f"A tabela {table_name} não contém a coluna animal_id."
+        )
+
+    data_type, column_type, nullable, column_key = column
+    if (
+        str(data_type).lower() not in ("int", "integer")
+        or "unsigned" in str(column_type).lower()
+    ):
+        raise AnimalApprovalSchemaMigrationError(
+            f"{table_name}.animal_id deve usar INT assinado compatível com Integer."
+        )
+    if str(nullable).upper() != "NO":
+        raise AnimalApprovalSchemaMigrationError(
+            f"{table_name}.animal_id deve ser NOT NULL."
+        )
+
+    primary_columns = conn.execute(text(
+        "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name "
+        "AND CONSTRAINT_NAME = 'PRIMARY' ORDER BY ORDINAL_POSITION"
+    ), {"table_name": table_name}).scalars().all()
+    if str(column_key).upper() != "PRI" or primary_columns != ["animal_id"]:
+        raise AnimalApprovalSchemaMigrationError(
+            f"{table_name}.animal_id deve ser a chave primária exclusiva."
+        )
+    if str(table_engine).lower() != "innodb":
+        raise AnimalApprovalSchemaMigrationError(
+            f"A tabela {table_name} deve usar InnoDB."
+        )
 
 
 def ensure_ajuda_schema():
@@ -340,7 +391,7 @@ def ensure_ajuda_schema():
         print(f'Alerta geral de migração: {exc}')
 
 def init_db_schema(Base=None):
-    """Cria as tabelas do ORM quando a aplicação inicializa."""
+    """Cria o schema ORM e, somente depois, executa as migrações adicionais."""
     try:
         if Base is None:
             from models import Base as BaseModel
@@ -348,6 +399,13 @@ def init_db_schema(Base=None):
             BaseModel.metadata.create_all(bind=engine)
         else:
             Base.metadata.create_all(bind=engine)
+    except Exception as exc:
+        logger.exception('Falha ao preparar o schema ORM.')
+        raise RuntimeError(
+            'A aplicação não pode iniciar porque falhou a preparação do schema ORM.'
+        ) from exc
+
+    try:
         ensure_ajuda_schema()
         print('Migração automática: Tabelas sincronizadas com sucesso.')
         print('Schema: modelo Animais Perdidos carregado.')

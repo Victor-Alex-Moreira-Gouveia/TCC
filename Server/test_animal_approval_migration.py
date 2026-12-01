@@ -215,3 +215,146 @@ def test_falha_nao_relacionada_mantem_aviso_sem_fail_fast(monkeypatch, capsys):
 
     output = capsys.readouterr().out
     assert "Alerta geral de migração: unrelated migration failure" in output
+
+
+
+def test_create_all_failure_aborts_schema_initialization_and_logs_traceback(monkeypatch, caplog):
+    def fail_create_all(*, bind):
+        raise RuntimeError("synthetic create_all failure")
+
+    monkeypatch.setattr(Base.metadata, "create_all", fail_create_all)
+    monkeypatch.setattr(app_config, "ensure_ajuda_schema", lambda: None)
+
+    with pytest.raises(RuntimeError, match="preparação do schema ORM") as error:
+        app_config.init_db_schema(Base)
+
+    assert isinstance(error.value.__cause__, RuntimeError)
+    assert "synthetic create_all failure" in caplog.text
+    assert any(record.exc_info for record in caplog.records)
+
+
+def test_create_all_failure_never_skips_approval_migration_silently(monkeypatch):
+    migration_calls = []
+
+    def fail_create_all(*, bind):
+        raise RuntimeError("create_all stopped before migration")
+
+    monkeypatch.setattr(Base.metadata, "create_all", fail_create_all)
+    monkeypatch.setattr(
+        app_config, "ensure_ajuda_schema", lambda: migration_calls.append("called")
+    )
+
+    with pytest.raises(RuntimeError, match="preparação do schema ORM"):
+        app_config.init_db_schema(Base)
+
+    assert migration_calls == []
+
+
+def test_successful_create_all_calls_ensure_schema_afterward(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        Base.metadata, "create_all", lambda *, bind: calls.append("create_all")
+    )
+    monkeypatch.setattr(
+        app_config, "ensure_ajuda_schema", lambda: calls.append("ensure_ajuda_schema")
+    )
+
+    app_config.init_db_schema(Base)
+
+    assert calls == ["create_all", "ensure_ajuda_schema"]
+
+
+def tombstone_schema(engine):
+    with engine.connect() as connection:
+        table_engine = connection.execute(text(
+            "SELECT ENGINE FROM information_schema.TABLES "
+            "WHERE TABLE_SCHEMA = DATABASE() "
+            "AND TABLE_NAME = 'animais_perdidos_negados'"
+        )).scalar_one_or_none()
+        column = connection.execute(text(
+            "SELECT DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY "
+            "FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() "
+            "AND TABLE_NAME = 'animais_perdidos_negados' "
+            "AND COLUMN_NAME = 'animal_id'"
+        )).one_or_none()
+        primary_columns = connection.execute(text(
+            "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE "
+            "WHERE TABLE_SCHEMA = DATABASE() "
+            "AND TABLE_NAME = 'animais_perdidos_negados' "
+            "AND CONSTRAINT_NAME = 'PRIMARY' ORDER BY ORDINAL_POSITION"
+        )).scalars().all()
+    return table_engine, column, primary_columns
+
+
+def test_tabela_auxiliar_ausente_e_criada_e_validada(scratch_schema, monkeypatch):
+    create_tables(scratch_schema)
+    with scratch_schema.begin() as connection:
+        connection.execute(text("DROP TABLE animais_perdidos_negados"))
+    monkeypatch.setattr(Base.metadata, "create_all", lambda *, bind: None)
+
+    app_config.init_db_schema(Base)
+
+    table_engine, column, primary_columns = tombstone_schema(scratch_schema)
+    assert str(table_engine).lower() == "innodb"
+    assert column is not None
+    assert str(column[0]).lower() in ("int", "integer")
+    assert "unsigned" not in str(column[1]).lower()
+    assert column[2] == "NO"
+    assert column[3] == "PRI"
+    assert primary_columns == ["animal_id"]
+
+
+def test_tabela_auxiliar_preexistente_compativel_e_aceita(scratch_schema):
+    create_tables(scratch_schema)
+
+    app_config.init_db_schema(Base)
+
+    table_engine, column, primary_columns = tombstone_schema(scratch_schema)
+    assert str(table_engine).lower() == "innodb"
+    assert column is not None
+    assert str(column[0]).lower() in ("int", "integer")
+    assert "unsigned" not in str(column[1]).lower()
+    assert column[2] == "NO"
+    assert column[3] == "PRI"
+    assert primary_columns == ["animal_id"]
+
+
+@pytest.mark.parametrize(
+    "column_definition, table_engine, error_fragment, expected_data_type, expected_nullable, expected_primary",
+    [
+        ("animal_id VARCHAR(30) NOT NULL PRIMARY KEY", "InnoDB", "INT assinado", "varchar", "NO", ["animal_id"]),
+        ("animal_id INT UNSIGNED NOT NULL PRIMARY KEY", "InnoDB", "INT assinado", "int", "NO", ["animal_id"]),
+        ("animal_id INT NULL", "InnoDB", "NOT NULL", "int", "YES", []),
+        ("animal_id INT NOT NULL", "InnoDB", "chave primária", "int", "NO", []),
+        ("animal_id INT NOT NULL PRIMARY KEY", "MyISAM", "InnoDB", "int", "NO", ["animal_id"]),
+        ("other_id INT NOT NULL PRIMARY KEY", "InnoDB", "não contém a coluna", None, None, ["other_id"]),
+    ],
+)
+def test_tabela_auxiliar_incompativel_falha_sem_ser_recriada(
+    scratch_schema, column_definition, table_engine, error_fragment,
+    expected_data_type, expected_nullable, expected_primary
+):
+    create_tables(scratch_schema)
+    with scratch_schema.begin() as connection:
+        connection.execute(text("DROP TABLE animais_perdidos_negados"))
+        connection.execute(text(
+            f"CREATE TABLE animais_perdidos_negados ({column_definition}) "
+            f"ENGINE={table_engine}"
+        ))
+
+    with scratch_schema.begin() as connection:
+        with pytest.raises(
+            app_config.AnimalApprovalSchemaMigrationError, match=error_fragment
+        ):
+            app_config._ensure_animal_approval_schema(connection)
+
+    preserved_engine, preserved_column, preserved_primary = tombstone_schema(scratch_schema)
+    assert str(preserved_engine).lower() == table_engine.lower()
+    if expected_data_type is None:
+        assert preserved_column is None
+    else:
+        assert preserved_column is not None
+        assert str(preserved_column[0]).lower() == expected_data_type
+        assert preserved_column[2] == expected_nullable
+    assert preserved_primary == expected_primary
